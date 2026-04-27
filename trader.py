@@ -96,14 +96,18 @@ class Trader:
     # ── HYDROGEL_PACK ─────────────────────────────────────────────────────
     # Four strictly separate modes — no cross-contamination:
     #  1. EOD (ts≥950000): aggressive flatten ONLY, backstop at FAIR±500.
-    #  2. COVER: close position aggressively when price reverts to FAIR.
-    #  3. Signal (|dev|>THR): sweep only, NO passive quotes in wrong direction.
-    #  4. Quiet zone (|dev|≤THR): passive MM at mid±7 only.
+    #  2. COVER: close signal position when price reverts toward FAIR.
+    #     Only fires when |pos|≥20 to avoid disrupting small passive fills.
+    #  3. Signal (|dev|>THR=50): sweep up to ±100 cap. THR raised from 30→50
+    #     because competition data runs at mean≈10033; THR=30 fired on 67% of
+    #     ticks, killing passive MM and accumulating -200 short against the trend.
+    #  4. Quiet zone (|dev|≤THR): passive MM at mid±7 (Mark 38 intercept).
     def _hydrogel(self, od: OrderDepth, pos: int, ts: int,
                   lim: int) -> List[Order]:
         FAIR      = 10000
-        THR       = 30
-        COVER_THR = 0
+        THR       = 50    # raised from 30: only signal at true extremes
+        COVER_THR = 20    # cover when within 20 of FAIR (not waiting for full reversion)
+        SIG_CAP   = 100   # max directional position from signal (not passive MM)
         MM_HALF   = 7
 
         bb = max(od.buy_orders) if od.buy_orders else None
@@ -148,9 +152,8 @@ class Trader:
 
         dev = mid - FAIR
 
-        # ── Mode 2: COVER — take profit when price reverts ─────────────────
-        if pos < 0 and dev <= COVER_THR:
-            # We're short and price is back at/below fair → close the short
+        # ── Mode 2: COVER — exit signal position on partial reversion ──────
+        if pos <= -20 and dev <= COVER_THR:
             for ap in sorted(od.sell_orders.keys()):
                 if buy_cap <= 0 or pos >= 0:
                     break
@@ -161,8 +164,7 @@ class Trader:
                     pos     += vol
             return orders
 
-        elif pos > 0 and dev >= -COVER_THR:
-            # We're long and price is back at/above fair → close the long
+        elif pos >= 20 and dev >= -COVER_THR:
             for bp in sorted(od.buy_orders.keys(), reverse=True):
                 if sell_cap <= 0 or pos <= 0:
                     break
@@ -173,24 +175,26 @@ class Trader:
                     pos      -= vol
             return orders
 
-        # ── Mode 3: Signal — sweep aggressively, NO passive quotes ─────────
-        elif dev > THR and sell_cap > 0:
+        # ── Mode 3: Signal — sweep up to SIG_CAP, NO passive quotes ────────
+        elif dev > THR:
+            sig_sell = min(sell_cap, max(0, SIG_CAP + pos))
             for bp in sorted(od.buy_orders.keys(), reverse=True):
-                if sell_cap <= 0:
+                if sig_sell <= 0:
                     break
-                vol = min(sell_cap, od.buy_orders[bp])
+                vol = min(sig_sell, od.buy_orders[bp])
                 if vol > 0:
                     orders.append(Order("HYDROGEL_PACK", bp, -vol))
-                    sell_cap -= vol
+                    sig_sell -= vol
 
-        elif dev < -THR and buy_cap > 0:
+        elif dev < -THR:
+            sig_buy = min(buy_cap, max(0, SIG_CAP - pos))
             for ap in sorted(od.sell_orders.keys()):
-                if buy_cap <= 0:
+                if sig_buy <= 0:
                     break
-                vol = min(buy_cap, -od.sell_orders[ap])
+                vol = min(sig_buy, -od.sell_orders[ap])
                 if vol > 0:
                     orders.append(Order("HYDROGEL_PACK", ap, vol))
-                    buy_cap -= vol
+                    sig_buy -= vol
 
         # ── Mode 4: Quiet zone — passive MM inside Mark 14's mid±8 ─────────
         else:
